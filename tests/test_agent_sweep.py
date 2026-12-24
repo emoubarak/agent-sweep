@@ -74,6 +74,49 @@ class Tmp(Sandbox):
         self.assertEqual([f.name for f in everything if not f.exists()], ["a b.log", "notes.md"])
 
 
+class UnmappedSessions(Sandbox):
+    """A session folder whose name is not its transcript's (/tmp/claude-<uid>/s/<number>)."""
+
+    def test_mentioned_by_a_recent_transcript_is_kept(self):
+        self.config.write_text(self.config.read_text().replace(f"idle_hours = {HOURS}", "idle_hours = 0.0005"))
+        live = self.write(self.sessions / "s" / "123" / "scratchpad" / "brief.md")
+        gone = self.write(self.sessions / "s" / "1234" / "scratchpad" / "brief.md")
+        time.sleep(2.5)
+        self.write(self.transcripts / "p" / "abc" / "subagents" / "agent-1.jsonl", f'{{"cwd": "{live.parent}"}}')
+        for command in (["tmp", "--hours", str(HOURS)], ["ram"]):
+            self.run_tool(*command, "--apply")
+            self.assertTrue(live.exists(), command)
+        self.assertFalse(gone.exists())
+
+    def test_without_any_transcript_it_waits_the_session_delay(self):
+        self.config.write_text(self.config.read_text().replace(f"idle_hours = {HOURS}", "idle_hours = 1"))
+        quiet = self.write(self.sessions / "s" / "555" / "notes.md")
+        time.sleep(1.5)
+        self.run_tool("tmp", "--hours", str(HOURS), "--apply")
+        self.assertTrue(quiet.exists())
+
+
+class Service(Sandbox):
+    def test_the_main_process_of_a_service_is_not_an_orphan(self):
+        link = self.base / NAME
+        link.symlink_to(sys.executable)
+        unit = f"agent-sweep-test-{os.getpid()}"
+        try:
+            r = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", str(link), "-c",
+                                "import time; time.sleep(60)", "--headless", f"--user-data-dir={self.root}/svc"],
+                               capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            self.skipTest("no systemd user manager")
+        if r.returncode:
+            self.skipTest("no systemd user manager")
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", unit], capture_output=True)
+        time.sleep(0.5)
+        show = subprocess.run(["systemctl", "--user", "show", "-p", "MainPID", "--value", unit], capture_output=True, text=True)
+        pid = int(show.stdout)
+        self.assertGreater(pid, 0)
+        self.assertNotIn(f"pid {pid},", self.run_tool("ram"))
+
+
 class Orphans(Sandbox):
     def orphan(self, profile):
         """A process named like the browser whose parent has exited."""

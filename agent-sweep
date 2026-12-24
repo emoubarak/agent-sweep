@@ -11,6 +11,7 @@ the main process of a systemd service. Config: ~/.config/agent-sweep/config.toml
 import argparse
 import fnmatch
 import os
+import re
 import shutil
 import signal
 import socket
@@ -254,21 +255,50 @@ def newest_and_size(folder, skip=None):
     return newest, size
 
 
-def transcript_recent(session, cfg, since):
+def active_sessions(cfg, since, skip=None):
+    """Session folders still in use, each judged as a whole: an old file in a live session's scratch folder is in use.
+
+    A folder is active if something in it changed recently, or if a recently written transcript is named after it or
+    mentions its path (some agents name the folder differently from the session). A folder with no transcript of its
+    name cannot be told apart from a quiet live session, so it gets at least sessions.idle_hours."""
+    folders = list(session_dirs(cfg))
+    transcripts = {}
     for root in cfg["sessions"]["transcripts"]:
-        for project in (os.listdir(root) if os.path.isdir(root) else []):
-            try:
-                if os.path.getmtime(os.path.join(root, project, session + ".jsonl")) > since:
-                    return True
-            except OSError:
-                pass
-    return False
-
-
-def session_active(folder, cfg, since, skip=None):
-    """A session is active if its transcript or anything in its folder changed recently. Judged as a whole: an old file
-    in a live session's scratch folder is still in use."""
-    return transcript_recent(os.path.basename(folder), cfg, since) or newest_and_size(folder, skip)[0] > since
+        for base, _, names in os.walk(root):
+            for name in names:
+                if name.endswith(".jsonl"):
+                    try:
+                        path = os.path.join(base, name)
+                        transcripts[path] = os.path.getmtime(path)
+                    except OSError:
+                        pass
+    known = {os.path.basename(t)[:-len(".jsonl")] for t in transcripts}
+    patient = min(since, time.time() - cfg["sessions"]["idle_hours"] * 3600)
+    limit = {d: since if os.path.basename(d) in known else patient for d in folders}
+    active = {d for d in folders if newest_and_size(d, skip)[0] > limit[d]}
+    waiting = {d.encode(): d for d in folders if d not in active}
+    for path, mtime in sorted(transcripts.items(), key=lambda t: -t[1]):
+        if not waiting or mtime <= patient:
+            break
+        name = os.path.basename(path)[:-len(".jsonl")]
+        for key, d in list(waiting.items()):
+            if name == os.path.basename(d) and mtime > limit[d]:
+                active.add(d)
+                del waiting[key]
+        if not waiting:
+            break
+        pattern = re.compile(b"(" + b"|".join(re.escape(k) for k in waiting) + rb")(?![\w-])")
+        try:
+            with open(path, "rb") as f:
+                for line in f:
+                    for key in pattern.findall(line):
+                        d = waiting.get(key)
+                        if d and mtime > limit[d]:
+                            active.add(d)
+                            del waiting[key]
+        except OSError:
+            pass
+    return active
 
 
 # --- commands ----------------------------------------------------------------------------------------------------
@@ -330,8 +360,9 @@ def sweep_ram(cfg, say):
 
     held = procs.held_paths()
     since = now - cfg["sessions"]["idle_hours"] * 3600
+    active = active_sessions(cfg, since)
     for d in session_dirs(cfg):
-        if any(under(h, d) for h in held) or session_active(d, cfg, since):
+        if d in active or any(under(h, d) for h in held):
             continue
         size = newest_and_size(d)[1]
         say(f"idle session folder: {d} ({size / 1048576:.0f} MB)")
@@ -349,13 +380,13 @@ def sweep_tmp(cfg, say, hours):
 
     for p, a, profile in browsers(procs, cfg):
         d = next((s for s in session_dirs(cfg) if under(profile, s)), None)
-        if d and not session_active(d, cfg, since, skip=profile):
+        if d and d not in active_sessions(cfg, since, skip=profile):
             say(f"browser of a finished session: pid {p}, {memory_kb(p) // 1024} MB (without its children)")
             if say.apply:
                 stop(procs.tree(p))
 
     held = procs.held_paths()
-    active = [d for d in session_dirs(cfg) if session_active(d, cfg, since) or any(under(h, d) for h in held)]
+    active = active_sessions(cfg, since) | {d for d in session_dirs(cfg) if any(under(h, d) for h in held)}
     device = os.lstat(root).st_dev
     keep = cfg["tmp"]["keep"]
     files, empty, size = [], [], 0

@@ -45,7 +45,7 @@ systemctl --user enable --now agent-sweep-ram.timer agent-sweep-tmp.timer
 
 - A browser whose parent process is alive, or that is the main process of a systemd service.
 - A browser whose profile is under `~/.config`, `~/.var`, `~/snap` or a path you add.
-- Anything inside a session folder that is still active: a recent transcript, a recently changed file, or a process working there. The folder is judged as a whole, so old notes in a live session stay.
+- Anything inside a session folder that is still active: a recently changed file, a process working there, or a recent transcript (subagent ones included) named after the folder or mentioning its path. The folder is judged as a whole, so old notes in a live session stay. A folder with no transcript of its name waits at least `sessions.idle_hours` (48), even under `tmp`.
 - Other users' processes and files.
 
 Settings are in [docs/instance.md](docs/instance.md).
@@ -67,6 +67,7 @@ One Python file reading `/proc`. "Orphaned" is decided from the parent process, 
 - A browser you start on purpose with `nohup` or `setsid`, headless, with no client connected, looks orphaned. Protect its profile path or run it as a service.
 - Any file in `/tmp` older than the limit and not held open goes, whoever in your session wrote it. Run without `--apply` first.
 - Open files and working directories are only visible for your own processes.
+- A session that stays silent longer than the delay, with no process in its folder, counts as finished. Transcripts kept outside `~/.claude/projects` must be listed in the config.
 - The session layout is Claude Code's (`/tmp/claude-<uid>/<project>/<session>/`); other agents need their paths in the config.
 
 ## License
