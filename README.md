@@ -70,6 +70,21 @@ Local only: `/proc`, the temp folder, agent transcript folders and `systemctl`. 
 - Any coding agent that keeps transcripts in a folder: list it in `sessions.transcripts`. The default is Claude Code's, and so is the session folder layout (`sessions.root`).
 - The saddlery installer, if you use it: it reads `tool.toml`. Without it, nothing changes.
 
+## Scope
+
+- Owns the leftovers of the current user: orphaned automation browsers, declared helper daemons, idle agent session folders and stale files in the temp folder.
+- Does not manage services or other users' processes (see [What is never touched](#what-is-never-touched)).
+- Works with Claude Code's session folders and transcripts if present. Without them, the browser and temp file cleanup still runs.
+- Works with systemd if present: timers, and a check that spares a service's main process. Without `systemctl`, run it by hand; that check is skipped, so read the dry run first.
+
+## Data sources
+
+- Running processes, open files and TCP connections: local `/proc`.
+- Service main PIDs: local `systemctl show`.
+- Temp files and session folders: local files under `/tmp` (configurable).
+- Session activity: local agent transcripts (`.jsonl`), searched for session folder paths.
+- Helper daemons: their environment variables, and a connection test on `127.0.0.1`.
+
 ## Tests
 
 ```sh
