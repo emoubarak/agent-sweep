@@ -331,7 +331,7 @@ def active_sessions(cfg, since, skip=None):
     return active
 
 
-# --- common verbs (workyard convention, section 4; copied from its template) --------------------------------------
+# --- common verbs (saddlery convention, section 4; copied from its template) --------------------------------------
 
 MARK = "# written by `" + NAME + " install`, sha256="
 

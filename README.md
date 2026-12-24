@@ -68,7 +68,7 @@ Local only: `/proc`, the temp folder, agent transcript folders and `systemctl`. 
 ## Works with
 
 - Any coding agent that keeps transcripts in a folder: list it in `sessions.transcripts`. The default is Claude Code's, and so is the session folder layout (`sessions.root`).
-- The workyard installer, if you use it: it reads `tool.toml`. Without it, nothing changes.
+- The saddlery installer, if you use it: it reads `tool.toml`. Without it, nothing changes.
 
 ## Tests
 
