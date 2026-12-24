@@ -1,0 +1,6 @@
+[Unit]
+Description=agent-sweep: stale files in the temp folder
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agent-sweep tmp --apply

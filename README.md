@@ -1,0 +1,74 @@
+# agent-sweep
+
+Clears what coding agents and browser automation leave behind on a Linux machine: headless browsers whose script died, helper daemons with nothing to talk to, and session scratch folders and temp files that stay in `/tmp`, which on many distributions is held in RAM.
+
+For people who run Claude Code or browser automation for days on the same machine.
+
+```
+$ agent-sweep ram
+[dry run] orphaned browser: pid 41213, 9 processes, 0.14 GB, profile /tmp/pw-4f2a
+[dry run] idle session folder: /tmp/claude-1000/-home-ada-app/2f6c... (212 MB)
+[dry run] total: 0.35 GB (RAM, swap and temp files)
+```
+
+(Illustrative output with made-up values.)
+
+## Install
+
+Linux, Python 3.11 or later, no dependencies.
+
+```sh
+git clone https://github.com/emoubarak/agent-sweep
+ln -s "$PWD/agent-sweep/agent-sweep" ~/.local/bin/agent-sweep
+agent-sweep ram
+agent-sweep tmp
+```
+
+## Use
+
+Both commands only list what they would do. Add `--apply` to do it.
+
+| Command | What it removes |
+|---|---|
+| `ram` | Orphaned Chrome or Chromium started with `--headless` or `--remote-debugging-port`, older than 2 hours, with no DevTools client connected (and its profile if it is in `/tmp`). Daemons you declare, when their browser no longer answers. Agent session folders idle for 48 hours. |
+| `tmp` | Your files in `/tmp` untouched for 6 hours (`--hours N`) that no process of yours holds open, then empty folders. Browsers left by a finished agent session. |
+
+To run them on a timer:
+
+```sh
+cp agent-sweep/systemd/* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now agent-sweep-ram.timer agent-sweep-tmp.timer
+```
+
+## What is never touched
+
+- A browser whose parent process is alive, or that is the main process of a systemd service.
+- A browser whose profile is under `~/.config`, `~/.var`, `~/snap` or a path you add.
+- Anything inside a session folder that is still active: a recent transcript, a recently changed file, or a process working there. The folder is judged as a whole, so old notes in a live session stay.
+- Other users' processes and files.
+
+Settings are in [docs/instance.md](docs/instance.md).
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+They use a temporary root and fake processes with a unique name. The orphan tests are skipped where orphaned processes are adopted by something other than init or `systemd --user`.
+
+## Design
+
+One Python file reading `/proc`. "Orphaned" is decided from the parent process, not from age or CPU use. A service's main process also has systemd as parent, so it is checked against the unit's `MainPID`.
+
+## Known limits
+
+- A browser you start on purpose with `nohup` or `setsid`, headless, with no client connected, looks orphaned. Protect its profile path or run it as a service.
+- Any file in `/tmp` older than the limit and not held open goes, whoever in your session wrote it. Run without `--apply` first.
+- Open files and working directories are only visible for your own processes.
+- The session layout is Claude Code's (`/tmp/claude-<uid>/<project>/<session>/`); other agents need their paths in the config.
+
+## License
+
+MIT

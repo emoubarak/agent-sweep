@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""agent-sweep: clear what coding agents and browser automation leave behind on a Linux machine.
+
+    agent-sweep ram              orphaned automation browsers, orphaned helper daemons, long idle agent session folders
+    agent-sweep tmp [--hours N]  your stale files in /tmp (often a tmpfs, so RAM), and browsers of finished sessions
+    add --apply to act; without it nothing is stopped or deleted, the actions are only listed
+
+Orphaned means: the process that launched it is gone (it was re-parented to init or `systemd --user`) and it is not
+the main process of a systemd service. Config: ~/.config/agent-sweep/config.toml (see docs/instance.md).
+"""
+import argparse
+import fnmatch
+import os
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import tomllib
+
+UID = os.getuid()
+
+DEFAULTS = {
+    "browsers": {
+        "names": ["chrome", "chrome-headless-shell", "headless_shell", "chromium", "chromium-browser"],
+        "min_age_minutes": 120,
+        # profiles under these paths are never touched (your everyday browser lives there)
+        "keep_profiles": ["~/.config", "~/.var", "~/snap"],
+    },
+    "sessions": {
+        "root": "/tmp/claude-{uid}",             # <root>/<project>/<session>/
+        "project_globs": ["-*", "s"],
+        "transcripts": ["~/.claude/projects"],   # <dir>/<project>/<session>.jsonl
+        "idle_hours": 48,
+    },
+    "tmp": {
+        "root": "/tmp",
+        "idle_hours": 6,
+        "keep": ["*/.X11-unix/*", "*/.ICE-unix/*", "*/tmux-*", "*.lock"],
+    },
+    "daemons": [],
+}
+
+
+def load_config():
+    path = os.environ.get("AGENT_SWEEP_CONFIG") or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "agent-sweep", "config.toml")
+    cfg = {k: (dict(v) if isinstance(v, dict) else list(v)) for k, v in DEFAULTS.items()}
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            user = tomllib.load(f)
+        for section, value in user.items():
+            if section not in cfg:
+                sys.exit(f"agent-sweep: unknown section [{section}] in {path}")
+            if section == "daemons":
+                cfg[section] = value
+                continue
+            unknown = set(value) - set(cfg[section])
+            if unknown:
+                sys.exit(f"agent-sweep: unknown keys in [{section}] of {path}: {', '.join(sorted(unknown))}")
+            cfg[section].update(value)
+    elif os.environ.get("AGENT_SWEEP_CONFIG"):
+        sys.exit(f"agent-sweep: no such config file: {path}")
+    expand = lambda p: os.path.abspath(os.path.expanduser(p.format(uid=UID)))
+    cfg["browsers"]["keep_profiles"] = [expand(p) for p in cfg["browsers"]["keep_profiles"]]
+    cfg["sessions"]["root"] = expand(cfg["sessions"]["root"])
+    roots = [expand(p) for p in cfg["sessions"]["transcripts"]]
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        roots.append(expand(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects")))
+    cfg["sessions"]["transcripts"] = roots
+    cfg["tmp"]["root"] = os.path.realpath(expand(cfg["tmp"]["root"]))
+    return cfg
+
+
+def under(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+# --- processes ---------------------------------------------------------------------------------------------------
+
+def read(pid, name):
+    try:
+        with open(f"/proc/{pid}/{name}", "rb") as f:
+            return f.read().decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def argv(pid):
+    a = [x for x in read(pid, "cmdline").split("\0") if x]
+    if len(a) == 1 and " --" in a[0]:
+        a = a[0].split(" ")  # Chrome rewrites its command line into a single string
+    return a
+
+
+class Processes:
+    """Snapshot of my processes."""
+
+    def __init__(self):
+        hz = os.sysconf("SC_CLK_TCK")
+        boot = time.time() - float(open("/proc/uptime").read().split()[0])
+        self.all = {}
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                if os.stat(f"/proc/{d}").st_uid != UID:
+                    continue
+            except OSError:
+                continue
+            fields = read(d, "stat").rpartition(")")[2].split()
+            if fields:
+                self.all[int(d)] = {"ppid": int(fields[1]), "start": boot + int(fields[19]) / hz}
+        self.adopters = {1}
+        for p in self.all:
+            a = argv(p)
+            if a and a[0].endswith("systemd") and "--user" in a:
+                self.adopters.add(p)
+
+    def orphan(self, pid):
+        return self.all[pid]["ppid"] in self.adopters and not service_main_pid(pid)
+
+    def tree(self, pid):
+        children = {}
+        for p, s in self.all.items():
+            children.setdefault(s["ppid"], []).append(p)
+        out, stack = [], [pid]
+        while stack:
+            p = stack.pop()
+            out.append(p)
+            stack += children.get(p, [])
+        return out
+
+    def held_paths(self):
+        """Working directories and open files of my processes."""
+        held = set()
+        for p in self.all:
+            links = [f"/proc/{p}/cwd"]
+            try:
+                links += [f"/proc/{p}/fd/{f}" for f in os.listdir(f"/proc/{p}/fd")]
+            except OSError:
+                pass
+            for link in links:
+                try:
+                    held.add(os.readlink(link))
+                except OSError:
+                    pass
+        return held
+
+
+def service_main_pid(pid):
+    """True if pid is the MainPID of a systemd service: a browser run as a service also has systemd as its parent."""
+    unit = read(pid, "cgroup").strip().rsplit("/", 1)[-1]
+    if not unit.endswith(".service") or unit.startswith("user@") or not shutil.which("systemctl"):
+        return False
+    for scope in (["--user"], []):
+        r = subprocess.run(["systemctl", *scope, "show", "-p", "MainPID", "--value", unit], capture_output=True, text=True)
+        if r.stdout.strip() == str(pid):
+            return True
+    return False
+
+
+def memory_kb(pid):
+    return sum(int(l.split()[1]) for l in read(pid, "status").splitlines()
+               if l.startswith(("RssAnon:", "RssShmem:", "VmSwap:")))
+
+
+def connected_ports():
+    """Local ports with at least one established connection."""
+    ports = set()
+    for f in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(f) as h:
+                for line in h.read().splitlines()[1:]:
+                    c = line.split()
+                    if c[3] == "01":
+                        ports.add(int(c[1].rsplit(":", 1)[1], 16))
+        except OSError:
+            pass
+    return ports
+
+
+def listening(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def stop(pids):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        alive = []
+        for p in pids:
+            try:
+                os.kill(p, sig)
+                alive.append(p)
+            except ProcessLookupError:
+                pass
+        end = time.time() + 10
+        while alive and time.time() < end and any(read(p, "cmdline") for p in alive):
+            time.sleep(0.2)
+
+
+def browsers(procs, cfg):
+    """(pid, args, profile) of orphaned browser main processes whose profile is not protected."""
+    for p in procs.all:
+        a = argv(p)
+        if not a or os.path.basename(a[0]) not in cfg["browsers"]["names"] or any(x.startswith("--type=") for x in a):
+            continue
+        profile = next((x.split("=", 1)[1] for x in a if x.startswith("--user-data-dir=")), "")
+        if not profile:
+            continue
+        profile = os.path.abspath(profile)
+        if any(under(profile, k) for k in cfg["browsers"]["keep_profiles"]) or not procs.orphan(p):
+            continue
+        yield p, a, profile
+
+
+# --- sessions ----------------------------------------------------------------------------------------------------
+
+def session_dirs(cfg):
+    root = cfg["sessions"]["root"]
+    for project in (os.listdir(root) if os.path.isdir(root) else []):
+        if not any(fnmatch.fnmatch(project, g) for g in cfg["sessions"]["project_globs"]):
+            continue
+        base = os.path.join(root, project)
+        if os.path.islink(base) or not os.path.isdir(base):
+            continue
+        for name in os.listdir(base):
+            d = os.path.join(base, name)
+            if os.path.isdir(d) and not os.path.islink(d):
+                yield d
+
+
+def newest_and_size(folder, skip=None):
+    newest, size = 0.0, 0
+    for base, dirs, files in os.walk(folder):
+        if skip:
+            dirs[:] = [d for d in dirs if not under(os.path.join(base, d), skip)]
+            if under(base, skip):
+                continue
+        for name in [""] + files:
+            try:
+                st = os.lstat(os.path.join(base, name) if name else base)
+            except OSError:
+                continue
+            if name or not skip:  # a folder's own date changes when the skipped profile is written
+                newest = max(newest, st.st_mtime)
+            if name:
+                size += st.st_size
+    return newest, size
+
+
+def transcript_recent(session, cfg, since):
+    for root in cfg["sessions"]["transcripts"]:
+        for project in (os.listdir(root) if os.path.isdir(root) else []):
+            try:
+                if os.path.getmtime(os.path.join(root, project, session + ".jsonl")) > since:
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def session_active(folder, cfg, since, skip=None):
+    """A session is active if its transcript or anything in its folder changed recently. Judged as a whole: an old file
+    in a live session's scratch folder is still in use."""
+    return transcript_recent(os.path.basename(folder), cfg, since) or newest_and_size(folder, skip)[0] > since
+
+
+# --- commands ----------------------------------------------------------------------------------------------------
+
+class Report:
+    def __init__(self, apply):
+        self.apply = apply
+
+    def __call__(self, message):
+        print(("" if self.apply else "[dry run] ") + message, flush=True)
+
+
+def sweep_ram(cfg, say):
+    now = time.time()
+    procs = Processes()
+    clients = connected_ports()
+    tmp_root = cfg["tmp"]["root"]
+    freed = 0
+
+    for p, a, profile in browsers(procs, cfg):
+        if now - procs.all[p]["start"] < cfg["browsers"]["min_age_minutes"] * 60:
+            continue
+        if not any(x.startswith(("--remote-debugging-port", "--headless")) for x in a):
+            continue
+        try:
+            with open(os.path.join(profile, "DevToolsActivePort")) as f:
+                if int(f.read().split()[0]) in clients:
+                    continue  # something still drives it
+        except (OSError, ValueError, IndexError):
+            fixed = next((x.split("=", 1)[1] for x in a if x.startswith("--remote-debugging-port=")), "0")
+            if fixed.isdigit() and int(fixed) in clients:
+                continue
+        pids = procs.tree(p)
+        kb = sum(memory_kb(x) for x in pids)
+        say(f"orphaned browser: pid {p}, {len(pids)} processes, {kb / 1048576:.2f} GB, profile {profile}")
+        freed += kb
+        if say.apply:
+            stop(pids)
+            if under(profile, tmp_root) and profile != tmp_root:
+                shutil.rmtree(profile, ignore_errors=True)  # throwaway profile
+
+    for rule in cfg["daemons"]:
+        for p, s in procs.all.items():
+            if rule["arg"] not in argv(p) or not procs.orphan(p) \
+                    or now - s["start"] < cfg["browsers"]["min_age_minutes"] * 60:
+                continue
+            env = dict(l.split("=", 1) for l in read(p, "environ").split("\0") if "=" in l)
+            try:
+                port = int(env.get(rule["url_env"], "").rsplit(":", 1)[1].split("/")[0])
+            except (IndexError, ValueError):
+                continue
+            if listening(port):
+                continue
+            kb = memory_kb(p)
+            say(f"helper daemon with no browser: pid {p} ({rule['arg']} {env.get(rule.get('name_env', ''), '')})")
+            freed += kb
+            if say.apply:
+                stop([p])
+
+    held = procs.held_paths()
+    since = now - cfg["sessions"]["idle_hours"] * 3600
+    for d in session_dirs(cfg):
+        if any(under(h, d) for h in held) or session_active(d, cfg, since):
+            continue
+        size = newest_and_size(d)[1]
+        say(f"idle session folder: {d} ({size / 1048576:.0f} MB)")
+        freed += size // 1024
+        if say.apply:
+            shutil.rmtree(d, ignore_errors=True)
+
+    say(f"total: {freed / 1048576:.2f} GB (RAM, swap and temp files)")
+
+
+def sweep_tmp(cfg, say, hours):
+    since = time.time() - (cfg["tmp"]["idle_hours"] if hours is None else hours) * 3600
+    root = cfg["tmp"]["root"]
+    procs = Processes()
+
+    for p, a, profile in browsers(procs, cfg):
+        d = next((s for s in session_dirs(cfg) if under(profile, s)), None)
+        if d and not session_active(d, cfg, since, skip=profile):
+            say(f"browser of a finished session: pid {p}, {memory_kb(p) // 1024} MB (without its children)")
+            if say.apply:
+                stop(procs.tree(p))
+
+    held = procs.held_paths()
+    active = [d for d in session_dirs(cfg) if session_active(d, cfg, since) or any(under(h, d) for h in held)]
+    device = os.lstat(root).st_dev
+    keep = cfg["tmp"]["keep"]
+    files, empty, size = [], [], 0
+    for base, dirs, names in os.walk(root):
+        childless = not dirs and not names
+        kept = []
+        for name in dirs:
+            d = os.path.join(base, name)
+            try:
+                st = os.lstat(d)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode) and st.st_dev == device and d not in active:
+                kept.append(name)
+        dirs[:] = kept
+        for name in names:
+            f = os.path.join(base, name)
+            try:
+                st = os.lstat(f)
+            except OSError:
+                continue
+            # both dates: a copy made with tar or cp -p keeps its old modification date
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != UID or max(st.st_mtime, st.st_ctime) > since:
+                continue
+            if f in held or any(fnmatch.fnmatch(f, g) for g in keep):
+                continue
+            files.append(f)
+            size += st.st_size
+        if base != root and childless:
+            try:
+                st = os.lstat(base)
+                if st.st_uid == UID and st.st_mtime < since and base not in held:
+                    empty.append(base)
+            except OSError:
+                pass
+    for f in files:
+        say(f"stale file: {f}")
+    say(f"{len(files)} files, {size / 1048576:.1f} MB; {len(empty)} empty folders")
+    if say.apply:
+        for f in files:
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        for d in empty:
+            try:
+                os.rmdir(d)
+            except OSError:
+                pass
+
+
+def main(argv_=None):
+    ap = argparse.ArgumentParser(prog="agent-sweep", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+    for name, help_ in (("ram", "orphaned browsers, daemons, idle session folders"), ("tmp", "stale files in the temp folder")):
+        p = sub.add_parser(name, help=help_)
+        p.add_argument("--apply", action="store_true", help="really stop and delete")
+        if name == "tmp":
+            p.add_argument("--hours", type=float, help="idle time before a file is stale (default from config: 6)")
+    a = ap.parse_args(argv_)
+    cfg = load_config()
+    say = Report(a.apply)
+    sweep_ram(cfg, say) if a.command == "ram" else sweep_tmp(cfg, say, a.hours)
+
+
+if __name__ == "__main__":
+    main()
