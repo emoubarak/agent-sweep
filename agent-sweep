@@ -27,6 +27,7 @@ import tomllib
 
 NAME = "agent-sweep"
 CONFIG_VARIABLE = "AGENT_SWEEP_CONFIG"
+HOME_VARIABLE = "AGENT_SWEEP_HOME"
 UID = os.getuid()
 UNITS = {
     "agent-sweep-ram": ("ram --apply", ("OnBootSec=15min", "OnUnitActiveSec=15min")),
@@ -66,8 +67,9 @@ DEFAULTS = {
 
 
 def config_path():
-    return os.environ.get(CONFIG_VARIABLE) or os.path.join(
-        os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), NAME, "config.toml")
+    home = os.environ.get(HOME_VARIABLE) or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), NAME)
+    return os.environ.get(CONFIG_VARIABLE) or os.path.join(os.path.expanduser(home), "config.toml")
 
 
 def load_config():
@@ -345,8 +347,9 @@ def units():
     out = {}
     for unit, (arguments, timer) in UNITS.items():
         service = f"[Unit]\nDescription={unit}\n\n[Service]\nType={'oneshot' if timer else 'simple'}\n"
-        if os.environ.get(CONFIG_VARIABLE):
-            service += f'Environment="{CONFIG_VARIABLE}={os.path.abspath(config_path())}"\n'
+        for variable in (HOME_VARIABLE, CONFIG_VARIABLE):
+            if os.environ.get(variable):
+                service += f'Environment="{variable}={os.path.abspath(os.environ[variable])}"\n'
         service += f'ExecStart="{command}" {arguments}\n'
         if not timer:
             service += "\n[Install]\nWantedBy=default.target\n"

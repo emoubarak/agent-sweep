@@ -55,9 +55,9 @@ agent-sweep install --enable
 
 ## Configuration
 
-`~/.config/agent-sweep/config.toml`, or the file named by `AGENT_SWEEP_CONFIG`. See [docs/instance.md](docs/instance.md).
+`~/.config/agent-sweep/config.toml`, or `config.toml` in the folder `AGENT_SWEEP_HOME`, or the file named by `AGENT_SWEEP_CONFIG`. See [docs/instance.md](docs/instance.md).
 
-## Perimeter
+## Scope
 
 Owns the clean-up of leftovers of the current user: orphaned automation browsers, declared helper daemons, agent session folders and stale temp files. Leaves services to systemd, containers to their engine, and other users' files alone.
 
