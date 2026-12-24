@@ -70,7 +70,8 @@ class Tmp(Sandbox):
         self.assertIn("[dry run]", out)
         self.assertTrue(all(f.exists() for f in everything))
 
-        self.run_tool("tmp", "--hours", str(HOURS), "--apply")
+        applied = self.run_tool("tmp", "--hours", str(HOURS), "--apply")
+        self.assertNotIn("stale file:", applied)
         self.assertEqual([f.name for f in everything if not f.exists()], ["a b.log", "notes.md"])
 
 

@@ -26,7 +26,7 @@ agent-sweep tmp
 
 ## Use
 
-Both commands only list what they would do. Add `--apply` to do it.
+Both commands only list what they would do. Add `--apply` to do it (`tmp --apply` then prints counts, not every file).
 
 | Command | What it removes |
 |---|---|

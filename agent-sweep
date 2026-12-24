@@ -422,8 +422,9 @@ def sweep_tmp(cfg, say, hours):
                     empty.append(base)
             except OSError:
                 pass
-    for f in files:
-        say(f"stale file: {f}")
+    if not say.apply:  # the dry run is the list to read; a timer's log only needs the count
+        for f in files:
+            say(f"stale file: {f}")
     say(f"{len(files)} files, {size / 1048576:.1f} MB; {len(empty)} empty folders")
     if say.apply:
         for f in files:
