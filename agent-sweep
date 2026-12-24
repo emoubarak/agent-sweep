@@ -440,7 +440,7 @@ def checks():
     path = config_path()
     out.append(("ok", "config", path if os.path.exists(path) else "defaults (no file)"))
     missing = [p for p in cfg["sessions"]["transcripts"] if not os.path.isdir(p)]
-    if missing:
+    if missing and os.path.isdir(cfg["sessions"]["root"]):  # no session folders: nothing to judge
         detail = "missing, so quiet sessions are judged by file dates: " + ", ".join(missing)
         out.append(("warning", "transcripts", detail))
     out.append(("ok", "systemd", "user manager answers") if systemctl("show-environment")
