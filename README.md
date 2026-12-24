@@ -53,7 +53,7 @@ Settings are in [docs/instance.md](docs/instance.md).
 ## Scope
 
 - Owns the leftovers of the current user: orphaned automation browsers, declared helper daemons, idle agent session folders and stale files in the temp folder.
-- Does not manage services or other users' processes, and frees no GPU memory on purpose (see [What is never touched](#what-is-never-touched)).
+- Does not manage services or other users' processes (see [What is never touched](#what-is-never-touched)).
 - Works with Claude Code's session folders and transcripts if present. Without them, the browser and temp file cleanup still runs.
 - Works with systemd if present: timers, and a check that spares a service's main process. Without `systemctl`, run it by hand; that check is skipped, so read the dry run first.
 
