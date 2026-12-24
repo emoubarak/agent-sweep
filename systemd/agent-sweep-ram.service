@@ -1,6 +1,0 @@
-[Unit]
-Description=agent-sweep: orphaned browsers and idle session folders
-
-[Service]
-Type=oneshot
-ExecStart=%h/.local/bin/agent-sweep ram --apply

@@ -1,0 +1,6 @@
+name = "agent-sweep"
+summary = "Clear what coding agents and browser automation leave behind on a Linux machine."
+command = "agent-sweep"
+skill = "skills/agent-sweep"
+approvals = false
+engine = false

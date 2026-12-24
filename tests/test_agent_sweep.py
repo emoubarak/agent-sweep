@@ -112,7 +112,8 @@ class Service(Sandbox):
             self.skipTest("no systemd user manager")
         self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", unit], capture_output=True)
         time.sleep(0.5)
-        show = subprocess.run(["systemctl", "--user", "show", "-p", "MainPID", "--value", unit], capture_output=True, text=True)
+        show = subprocess.run(["systemctl", "--user", "show", "-p", "MainPID", "--value", unit],
+                              capture_output=True, text=True)
         pid = int(show.stdout)
         self.assertGreater(pid, 0)
         self.assertNotIn(f"pid {pid},", self.run_tool("ram"))
@@ -182,6 +183,65 @@ class Config(Sandbox):
         r = subprocess.run([sys.executable, str(TOOL), "tmp"], capture_output=True, text=True,
                            env={**os.environ, "AGENT_SWEEP_CONFIG": str(self.config)})
         self.assertIn("unknown keys", r.stderr)
+
+
+
+class Verbs(unittest.TestCase):
+    """install, uninstall, doctor, config against a throwaway HOME and a fake systemctl that records its calls."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.calls = self.home / "systemctl.log"
+        fake = self.home / "bin" / "systemctl"
+        fake.parent.mkdir()
+        fake.write_text(f'#!/bin/sh\necho "$@" >> "{self.calls}"\n')
+        fake.chmod(0o755)
+        self.env = {**os.environ, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / ".config"),
+                    "PATH": f"{fake.parent}{os.pathsep}{os.environ['PATH']}"}
+        self.env.pop("AGENT_SWEEP_CONFIG", None)
+        self.units = self.home / ".config" / "systemd" / "user"
+
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, str(TOOL), *args], capture_output=True, text=True, env=self.env,
+                              timeout=60)
+
+    def test_install_writes_units_and_enables_only_on_request(self):
+        self.assertEqual(self.run_tool("install").returncode, 0)
+        timer = self.units / "agent-sweep-ram.timer"
+        self.assertIn("OnUnitActiveSec=15min", timer.read_text())
+        self.assertIn(f'ExecStart="{TOOL}" ram --apply', (self.units / "agent-sweep-ram.service").read_text())
+        self.assertNotIn("enable", self.calls.read_text())
+        self.run_tool("install", "--enable")
+        self.assertIn("enable --now agent-sweep-ram.timer agent-sweep-tmp.timer", self.calls.read_text())
+
+    def test_what_the_owner_wrote_is_kept(self):
+        config = self.home / ".config" / "agent-sweep" / "config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text("[tmp]\nidle_hours = 9\n")
+        self.units.mkdir(parents=True)
+        mine = self.units / "agent-sweep-tmp.timer"
+        mine.write_text("[Timer]\nOnCalendar=daily\n")
+        self.run_tool("install")
+        ours = self.units / "agent-sweep-ram.timer"
+        ours.write_text(ours.read_text() + "# edited\n")
+        self.run_tool("install")
+        self.run_tool("uninstall")
+        self.assertEqual(config.read_text(), "[tmp]\nidle_hours = 9\n")
+        self.assertEqual(mine.read_text(), "[Timer]\nOnCalendar=daily\n")
+        self.assertIn("# edited", ours.read_text())
+        self.assertFalse((self.units / "agent-sweep-ram.service").exists())
+
+    def test_doctor_reports_a_broken_config_without_a_traceback(self):
+        self.assertEqual(self.run_tool("doctor").returncode, 0)
+        config = self.home / ".config" / "agent-sweep" / "config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text("[tmp\n")
+        done = self.run_tool("doctor", "--json")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("failure", done.stdout)
+        self.assertNotIn("Traceback", done.stderr)
 
 
 if __name__ == "__main__":

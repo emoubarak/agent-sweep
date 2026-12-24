@@ -7,9 +7,13 @@
 
 Orphaned means: the process that launched it is gone (it was re-parented to init or `systemd --user`) and it is not
 the main process of a systemd service. Config: ~/.config/agent-sweep/config.toml (see docs/instance.md).
+
+    agent-sweep install [--enable] | uninstall | doctor | config | status
 """
 import argparse
 import fnmatch
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -21,7 +25,23 @@ import sys
 import time
 import tomllib
 
+NAME = "agent-sweep"
+CONFIG_VARIABLE = "AGENT_SWEEP_CONFIG"
 UID = os.getuid()
+UNITS = {
+    "agent-sweep-ram": ("ram --apply", ("OnBootSec=15min", "OnUnitActiveSec=15min")),
+    "agent-sweep-tmp": ("tmp --apply", ("OnCalendar=hourly", "Persistent=true")),
+}
+TEMPLATE = """# agent-sweep settings. Nothing is required: every value shown is the default (docs/instance.md).
+# [browsers]
+# min_age_minutes = 120
+# keep_profiles = ["~/.config", "~/.var", "~/snap"]
+# [sessions]
+# transcripts = ["~/.claude/projects"]   # the transcript folder of each coding agent you run
+# idle_hours = 48
+# [tmp]
+# idle_hours = 6
+"""
 
 DEFAULTS = {
     "browsers": {
@@ -45,9 +65,13 @@ DEFAULTS = {
 }
 
 
+def config_path():
+    return os.environ.get(CONFIG_VARIABLE) or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), NAME, "config.toml")
+
+
 def load_config():
-    path = os.environ.get("AGENT_SWEEP_CONFIG") or os.path.join(
-        os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "agent-sweep", "config.toml")
+    path = config_path()
     cfg = {k: (dict(v) if isinstance(v, dict) else list(v)) for k, v in DEFAULTS.items()}
     if os.path.exists(path):
         with open(path, "rb") as f:
@@ -64,7 +88,10 @@ def load_config():
             cfg[section].update(value)
     elif os.environ.get("AGENT_SWEEP_CONFIG"):
         sys.exit(f"agent-sweep: no such config file: {path}")
-    expand = lambda p: os.path.abspath(os.path.expanduser(p.format(uid=UID)))
+
+    def expand(p):
+        return os.path.abspath(os.path.expanduser(p.format(uid=UID)))
+
     cfg["browsers"]["keep_profiles"] = [expand(p) for p in cfg["browsers"]["keep_profiles"]]
     cfg["sessions"]["root"] = expand(cfg["sessions"]["root"])
     roots = [expand(p) for p in cfg["sessions"]["transcripts"]]
@@ -157,15 +184,16 @@ def service_main_pid(pid):
     if not unit.endswith(".service") or unit.startswith("user@") or not shutil.which("systemctl"):
         return False
     for scope in (["--user"], []):
-        r = subprocess.run(["systemctl", *scope, "show", "-p", "MainPID", "--value", unit], capture_output=True, text=True)
+        r = subprocess.run(["systemctl", *scope, "show", "-p", "MainPID", "--value", unit],
+                           capture_output=True, text=True)
         if r.stdout.strip() == str(pid):
             return True
     return False
 
 
 def memory_kb(pid):
-    return sum(int(l.split()[1]) for l in read(pid, "status").splitlines()
-               if l.startswith(("RssAnon:", "RssShmem:", "VmSwap:")))
+    return sum(int(line.split()[1]) for line in read(pid, "status").splitlines()
+               if line.startswith(("RssAnon:", "RssShmem:", "VmSwap:")))
 
 
 def connected_ports():
@@ -301,6 +329,183 @@ def active_sessions(cfg, since, skip=None):
     return active
 
 
+# --- common verbs (workyard convention, section 4; copied from its template) --------------------------------------
+
+MARK = "# written by `" + NAME + " install`, sha256="
+
+
+def unit_folder():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "systemd", "user")
+
+
+def units():
+    """File name -> text, stamped with its own digest so that an edit by the owner is noticed."""
+    command = os.path.abspath(__file__)
+    out = {}
+    for unit, (arguments, timer) in UNITS.items():
+        service = f"[Unit]\nDescription={unit}\n\n[Service]\nType={'oneshot' if timer else 'simple'}\n"
+        if os.environ.get(CONFIG_VARIABLE):
+            service += f'Environment="{CONFIG_VARIABLE}={os.path.abspath(config_path())}"\n'
+        service += f'ExecStart="{command}" {arguments}\n'
+        if not timer:
+            service += "\n[Install]\nWantedBy=default.target\n"
+        out[f"{unit}.service"] = service
+        if timer:
+            out[f"{unit}.timer"] = (f"[Unit]\nDescription={unit} timer\n\n[Timer]\n" + "\n".join(timer)
+                                    + "\n\n[Install]\nWantedBy=timers.target\n")
+    return {name: MARK + hashlib.sha256(text.encode()).hexdigest() + "\n" + text for name, text in out.items()}
+
+
+def untouched(path):
+    with open(path, encoding="utf-8") as f:
+        first, rest = f.readline(), f.read()
+    return first.startswith(MARK) and first.strip()[len(MARK):] == hashlib.sha256(rest.encode()).hexdigest()
+
+
+def systemctl(*arguments):
+    """`systemctl --user`, or None without a systemctl or a user manager."""
+    if not shutil.which("systemctl"):
+        return None
+    done = subprocess.run(["systemctl", "--user", *arguments], capture_output=True, text=True)
+    return None if "Failed to connect to" in done.stderr else done
+
+
+def main_units():
+    return [f"{u}.timer" if timer else f"{u}.service" for u, (_, timer) in UNITS.items()]
+
+
+def install(enable):
+    path = config_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    try:
+        with open(path, "x", encoding="utf-8") as f:
+            f.write(TEMPLATE)
+        print(f"config written: {path}")
+    except FileExistsError:
+        print(f"config kept: {path}")
+    for name, text in units().items():
+        target = os.path.join(unit_folder(), name)
+        if os.path.lexists(target) and (os.path.islink(target) or not untouched(target)):
+            print(f"unit kept (edited or not written by {NAME}): {target}")
+            continue
+        os.makedirs(unit_folder(), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(text)
+        print(f"unit written: {target}")
+    if not UNITS:
+        return 0
+    if systemctl("daemon-reload") is None:
+        print("No systemd user manager here: nothing was scheduled.")
+        return 1 if enable else 0
+    if not enable:
+        print(f"Not enabled. To schedule: {NAME} install --enable")
+        return 0
+    done = systemctl("enable", "--now", *main_units())
+    if done is None or done.returncode != 0:
+        print(f"enable failed: {done.stderr.strip() if done else 'no answer'}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def uninstall(purge):
+    ours = [n for n in units() if os.path.isfile(os.path.join(unit_folder(), n))
+            and not os.path.islink(os.path.join(unit_folder(), n)) and untouched(os.path.join(unit_folder(), n))]
+    enabled = [n for n in main_units() if n in ours]
+    if enabled:
+        systemctl("disable", "--now", *enabled)
+    for name in ours:
+        os.unlink(os.path.join(unit_folder(), name))
+        print(f"unit removed: {name}")
+    if ours:
+        systemctl("daemon-reload")
+    if purge and os.path.exists(config_path()):
+        os.unlink(config_path())
+        print(f"config removed: {config_path()}")
+    elif os.path.exists(config_path()):
+        print(f"config kept: {config_path()} (--purge removes it)")
+    return 0
+
+
+def checks():
+    """(status, name, detail) with status ok, warning or failure."""
+    version = sys.version_info
+    out = [("ok" if version >= (3, 11) else "failure", "python", f"{version.major}.{version.minor}")]
+    out.append(("ok", "proc", "/proc readable") if os.path.exists("/proc/uptime")
+               else ("failure", "proc", "/proc is missing: Linux only"))
+    try:
+        cfg = load_config()
+    except (SystemExit, Exception) as error:
+        return out + [("failure", "config", str(error))]
+    path = config_path()
+    out.append(("ok", "config", path if os.path.exists(path) else "defaults (no file)"))
+    missing = [p for p in cfg["sessions"]["transcripts"] if not os.path.isdir(p)]
+    if missing:
+        detail = "missing, so quiet sessions are judged by file dates: " + ", ".join(missing)
+        out.append(("warning", "transcripts", detail))
+    out.append(("ok", "systemd", "user manager answers") if systemctl("show-environment")
+               else ("warning", "systemd", "no user manager: timers cannot run"))
+    return out
+
+
+def doctor(as_json):
+    try:
+        results = checks()
+    except Exception as error:  # a crashing check is a failure, never a traceback
+        results = [("failure", "checks", f"{type(error).__name__}: {error}")]
+    if as_json:
+        print(json.dumps([{"status": s, "name": n, "detail": d} for s, n, d in results]))
+    else:
+        for status, name, detail in results:
+            print(f"[{status}] {name}: {detail}")
+    return 1 if any(s == "failure" for s, _, _ in results) else 0
+
+
+def status(as_json):
+    rows = []
+    for unit in main_units():
+        active, enabled = systemctl("is-active", unit), systemctl("is-enabled", unit)
+        rows.append({"unit": unit, "enabled": enabled.stdout.strip() if enabled else "unknown",
+                     "active": active.stdout.strip() if active else "unknown"})
+    data = {"tool": NAME, "config": config_path(), "units": rows}
+    if as_json:
+        print(json.dumps(data))
+    else:
+        print(f"config: {data['config']}")
+        for row in rows:
+            print(f"{row['unit']}: {row['enabled']}, {row['active']}")
+    return 0
+
+
+def add_common_verbs(sub):
+    p = sub.add_parser("install", help="write the config (never over yours) and the systemd user units")
+    p.add_argument("--enable", action="store_true", help="also enable and start the units")
+    p = sub.add_parser("uninstall", help="disable and remove the units written by install")
+    p.add_argument("--purge", action="store_true", help="also delete the config file")
+    p = sub.add_parser("doctor", help="check the installation; exit 1 only on a failure")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("config", help="show the effective configuration")
+    p.add_argument("--path", action="store_true", help="print the file's path only")
+    p = sub.add_parser("status", help="config file and units")
+    p.add_argument("--json", action="store_true")
+
+
+def run_common_verb(a):
+    """Exit status of a common verb, or None when the verb is the tool's own."""
+    if a.command == "install":
+        return install(a.enable)
+    if a.command == "uninstall":
+        return uninstall(a.purge)
+    if a.command == "doctor":
+        return doctor(a.json)
+    if a.command == "status":
+        return status(a.json)
+    if a.command == "config":
+        print(config_path() if a.path else json.dumps(load_config(), indent=2))
+        return 0
+    return None
+
+
 # --- commands ----------------------------------------------------------------------------------------------------
 
 class Report:
@@ -345,7 +550,7 @@ def sweep_ram(cfg, say):
             if rule["arg"] not in argv(p) or not procs.orphan(p) \
                     or now - s["start"] < cfg["browsers"]["min_age_minutes"] * 60:
                 continue
-            env = dict(l.split("=", 1) for l in read(p, "environ").split("\0") if "=" in l)
+            env = dict(v.split("=", 1) for v in read(p, "environ").split("\0") if "=" in v)
             try:
                 port = int(env.get(rule["url_env"], "").rsplit(":", 1)[1].split("/")[0])
             except (IndexError, ValueError):
@@ -378,7 +583,7 @@ def sweep_tmp(cfg, say, hours):
     root = cfg["tmp"]["root"]
     procs = Processes()
 
-    for p, a, profile in browsers(procs, cfg):
+    for p, _, profile in browsers(procs, cfg):
         d = next((s for s in session_dirs(cfg) if under(profile, s)), None)
         if d and d not in active_sessions(cfg, since, skip=profile):
             say(f"browser of a finished session: pid {p}, {memory_kb(p) // 1024} MB (without its children)")
@@ -440,18 +645,23 @@ def sweep_tmp(cfg, say, hours):
 
 
 def main(argv_=None):
-    ap = argparse.ArgumentParser(prog="agent-sweep", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(prog=NAME, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
-    for name, help_ in (("ram", "orphaned browsers, daemons, idle session folders"), ("tmp", "stale files in the temp folder")):
+    for name, help_ in (("ram", "orphaned browsers, daemons, idle session folders"),
+                        ("tmp", "stale files in the temp folder")):
         p = sub.add_parser(name, help=help_)
         p.add_argument("--apply", action="store_true", help="really stop and delete")
         if name == "tmp":
             p.add_argument("--hours", type=float, help="idle time before a file is stale (default from config: 6)")
+    add_common_verbs(sub)
     a = ap.parse_args(argv_)
+    code = run_common_verb(a)
+    if code is not None:
+        return code
     cfg = load_config()
     say = Report(a.apply)
     sweep_ram(cfg, say) if a.command == "ram" else sweep_tmp(cfg, say, a.hours)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

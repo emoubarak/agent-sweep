@@ -19,10 +19,15 @@ Linux, Python 3.11 or later, no dependencies.
 
 ```sh
 git clone https://github.com/emoubarak/agent-sweep
+mkdir -p ~/.local/bin
 ln -s "$PWD/agent-sweep/agent-sweep" ~/.local/bin/agent-sweep
-agent-sweep ram
+agent-sweep install     # writes the commented config and the systemd user units, enables nothing
+agent-sweep doctor
+agent-sweep ram         # lists, stops nothing
 agent-sweep tmp
 ```
+
+`~/.local/bin` must be on your `PATH`. Update with `git pull`.
 
 ## Use
 
@@ -33,13 +38,13 @@ Both commands only list what they would do. Add `--apply` to do it (`tmp --apply
 | `ram` | Orphaned Chrome or Chromium started with `--headless` or `--remote-debugging-port`, older than 2 hours, with no DevTools client connected (and its profile if it is in `/tmp`). Daemons you declare, when their browser no longer answers. Agent session folders idle for 48 hours. |
 | `tmp` | Your files in `/tmp` untouched for 6 hours (`--hours N`) that no process of yours holds open, then empty folders. Browsers left by a finished agent session. |
 
-To run them on a timer:
+To run them on a timer (`ram` every 15 minutes, `tmp` every hour):
 
 ```sh
-cp agent-sweep/systemd/* ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now agent-sweep-ram.timer agent-sweep-tmp.timer
+agent-sweep install --enable
 ```
+
+`agent-sweep uninstall` removes the units it wrote; a unit you edited is kept. `agent-sweep status` shows their state.
 
 ## What is never touched
 
@@ -48,7 +53,22 @@ systemctl --user enable --now agent-sweep-ram.timer agent-sweep-tmp.timer
 - Anything inside a session folder that is still active: a recently changed file, a process working there, or a recent transcript (subagent ones included) named after the folder or mentioning its path. The folder is judged as a whole, so old notes in a live session stay. A folder with no transcript of its name waits at least `sessions.idle_hours` (48), even under `tmp`.
 - Other users' processes and files.
 
-Settings are in [docs/instance.md](docs/instance.md).
+## Configuration
+
+`~/.config/agent-sweep/config.toml`, or the file named by `AGENT_SWEEP_CONFIG`. See [docs/instance.md](docs/instance.md).
+
+## Perimeter
+
+Owns the clean-up of leftovers of the current user: orphaned automation browsers, declared helper daemons, agent session folders and stale temp files. Leaves services to systemd, containers to their engine, and other users' files alone.
+
+## Data sources
+
+Local only: `/proc`, the temp folder, agent transcript folders and `systemctl`. No network, no account, no model.
+
+## Works with
+
+- Any coding agent that keeps transcripts in a folder: list it in `sessions.transcripts`. The default is Claude Code's, and so is the session folder layout (`sessions.root`).
+- The workyard installer, if you use it: it reads `tool.toml`. Without it, nothing changes.
 
 ## Tests
 
