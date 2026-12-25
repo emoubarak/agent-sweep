@@ -1,6 +1,6 @@
 # agent-sweep
 
-<p align="center"><img src="docs/banner.svg" alt="agent-sweep: clear what coding agents and browser automation leave behind" width="100%"></p>
+<p align="center"><img src="docs/banner.svg" alt="agent-sweep: clear what coding agents and browser automation leave behind" width="640"></p>
 
 [![tests](https://github.com/emoubarak/agent-sweep/actions/workflows/test.yml/badge.svg)](https://github.com/emoubarak/agent-sweep/actions/workflows/test.yml)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
@@ -12,7 +12,15 @@
 - **It spares what is in use.** Active session folders, browsers with a live parent and profiles under `~/.config` are [not touched](#what-is-never-touched).
 - **It stays local.** One Python file reading `/proc`: no network, no account, no model.
 
-<p align="center"><img src="docs/ram.svg" alt="Dry run of agent-sweep ram and tmp, illustrative output with made-up values" width="90%"></p>
+```text
+$ agent-sweep ram
+[dry run] orphaned browser: pid 41213, 9 processes, 0.14 GB, profile /tmp/pw-4f2a
+[dry run] idle session folder: /tmp/claude-1000/-home-ada-app/2f6c... (212 MB)
+[dry run] total: 0.35 GB (RAM, swap and temp files)
+$ agent-sweep tmp
+[dry run] stale file: /tmp/export-ada.csv
+[dry run] 1 files, 0.0 MB; 0 empty folders
+```
 
 (Illustrative output with made-up values.)
 
