@@ -36,7 +36,7 @@ agent-sweep tmp
 
 Clears what coding agents and browser automation leave behind on a Linux machine: headless browsers whose script died, helper daemons with nothing to talk to, and session scratch folders and temp files that stay in `/tmp`, which on many distributions is held in RAM.
 
-For people who run Claude Code or browser automation for days on the same machine.
+For people who run coding agents or browser automation for days on the same machine.
 
 ## Use
 
