@@ -1,15 +1,18 @@
 # agent-sweep
 
-Clears what coding agents and browser automation leave behind on a Linux machine: headless browsers whose script died, helper daemons with nothing to talk to, and session scratch folders and temp files that stay in `/tmp`, which on many distributions is held in RAM.
+<p align="center"><img src="docs/banner.svg" alt="agent-sweep: clear what coding agents and browser automation leave behind" width="100%"></p>
 
-For people who run Claude Code or browser automation for days on the same machine.
+[![tests](https://github.com/emoubarak/agent-sweep/actions/workflows/test.yml/badge.svg)](https://github.com/emoubarak/agent-sweep/actions/workflows/test.yml)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue)
+![No dependency](https://img.shields.io/badge/dependencies-none-brightgreen)
 
-```
-$ agent-sweep ram
-[dry run] orphaned browser: pid 41213, 9 processes, 0.14 GB, profile /tmp/pw-4f2a
-[dry run] idle session folder: /tmp/claude-1000/-home-ada-app/2f6c... (212 MB)
-[dry run] total: 0.35 GB (RAM, swap and temp files)
-```
+**Free the memory and `/tmp` space that dead headless browsers and old agent sessions still hold on your Linux machine.**
+
+- **It lists first.** Nothing is stopped or deleted until you add `--apply` or enable the timers.
+- **It spares what is in use.** Active session folders, browsers with a live parent and profiles under `~/.config` are [not touched](#what-is-never-touched).
+- **It stays local.** One Python file reading `/proc`: no network, no account, no model.
+
+<p align="center"><img src="docs/ram.svg" alt="Dry run of agent-sweep ram and tmp, illustrative output with made-up values" width="90%"></p>
 
 (Illustrative output with made-up values.)
 
@@ -29,6 +32,12 @@ agent-sweep tmp
 
 `~/.local/bin` must be on your `PATH`. Update with `git pull`.
 
+## What it does
+
+Clears what coding agents and browser automation leave behind on a Linux machine: headless browsers whose script died, helper daemons with nothing to talk to, and session scratch folders and temp files that stay in `/tmp`, which on many distributions is held in RAM.
+
+For people who run Claude Code or browser automation for days on the same machine.
+
 ## Use
 
 Both commands only list what they would do. Add `--apply` to do it (`tmp --apply` then prints counts, not every file).
@@ -38,7 +47,7 @@ Both commands only list what they would do. Add `--apply` to do it (`tmp --apply
 | `ram` | Orphaned Chrome or Chromium started with `--headless` or `--remote-debugging-port`, older than 2 hours, with no DevTools client connected (and its profile if it is in `/tmp`). Daemons you declare, when their browser no longer answers. Agent session folders idle for 48 hours. |
 | `tmp` | Your files in `/tmp` untouched for 6 hours (`--hours N`) that no process of yours holds open, then empty folders. Browsers left by a finished agent session. |
 
-To run them on a timer (`ram` every 15 minutes, `tmp` every hour):
+To run them on a timer (`ram` every 15 minutes, `tmp` every hour). The timers run with `--apply`, so read a dry run first:
 
 ```sh
 agent-sweep install --enable
@@ -59,31 +68,25 @@ agent-sweep install --enable
 
 ## Scope
 
-Owns the clean-up of leftovers of the current user: orphaned automation browsers, declared helper daemons, agent session folders and stale temp files. Leaves services to systemd, containers to their engine, and other users' files alone.
-
-## Data sources
-
-Local only: `/proc`, the temp folder, agent transcript folders and `systemctl`. No network, no account, no model.
-
-## Works with
-
-- Any coding agent that keeps transcripts in a folder: list it in `sessions.transcripts`. The default is Claude Code's, and so is the session folder layout (`sessions.root`).
-- The saddlery installer, if you use it: it reads `tool.toml`. Without it, nothing changes.
-
-## Scope
-
-- Owns the leftovers of the current user: orphaned automation browsers, declared helper daemons, idle agent session folders and stale files in the temp folder.
-- Does not manage services or other users' processes (see [What is never touched](#what-is-never-touched)).
+- Owns the clean-up of leftovers of the current user: orphaned automation browsers, declared helper daemons, idle agent session folders and stale files in the temp folder.
+- Leaves services to systemd and containers to their engine. Does not manage other users' processes or files (see [What is never touched](#what-is-never-touched)).
 - Works with Claude Code's session folders and transcripts if present. Without them, the browser and temp file cleanup still runs.
 - Works with systemd if present: timers, and a check that spares a service's main process. Without `systemctl`, run it by hand; that check is skipped, so read the dry run first.
 
 ## Data sources
+
+Local only, no network, no account, no model.
 
 - Running processes, open files and TCP connections: local `/proc`.
 - Service main PIDs: local `systemctl show`.
 - Temp files and session folders: local files under `/tmp` (configurable).
 - Session activity: local agent transcripts (`.jsonl`), searched for session folder paths.
 - Helper daemons: their environment variables, and a connection test on `127.0.0.1`.
+
+## Works with
+
+- Any coding agent that keeps transcripts in a folder: list it in `sessions.transcripts`. The default is Claude Code's, and so is the session folder layout (`sessions.root`).
+- The saddlery installer, if you use it: it reads `tool.toml`. Without it, nothing changes.
 
 ## Tests
 
